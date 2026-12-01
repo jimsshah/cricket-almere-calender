@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, signInAnonymously } from "@firebase/auth";
 import { onMessage } from "@firebase/messaging";
-import { api, readRosterEvents } from "./api.js";
+import {
+  getNextPollDelayMs,
+  shouldRefreshOnTrigger,
+} from "../shared/polling-schedule.js";
+import { api, getRosterState } from "./api.js";
 import { auth } from "./firebase.js";
 import { disablePushNotifications, enablePushNotifications } from "./push.js";
 
@@ -50,6 +54,43 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+  const pollAbortRef = useRef(null);
+  const lastActivityAtRef = useRef(Date.now());
+  const lastFetchAtRef = useRef(0);
+
+  const applyRosterState = useCallback((state) => {
+    const settings = state.settings || {};
+    setWeeklyCode(settings.code || "");
+    setMatchDate(settings.matchDate || "");
+    setPaymentLink(settings.paymentLink || "");
+    setAdminDateInput((previous) => previous || settings.matchDate || "");
+    setAdminLinkInput((previous) => previous || settings.paymentLink || "");
+    setPlayers(state.players || []);
+    setDepartures(state.departures || []);
+    setHistory(state.history || []);
+  }, []);
+
+  const refreshState = useCallback(async ({ force = false } = {}) => {
+    if (!user) return;
+    const now = Date.now();
+    if (!force && !shouldRefreshOnTrigger({ now, lastFetchAt: lastFetchAtRef.current })) {
+      return;
+    }
+    pollAbortRef.current?.abort();
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    lastFetchAtRef.current = now;
+    try {
+      const state = await getRosterState(user, controller.signal);
+      if (pollAbortRef.current === controller && !controller.signal.aborted) {
+        applyRosterState(state);
+      }
+    } catch (fetchError) {
+      if (fetchError?.name !== "AbortError") {
+        console.warn("Could not refresh roster state:", fetchError);
+      }
+    }
+  }, [applyRosterState, user]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
@@ -74,33 +115,70 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return undefined;
-    const controller = new AbortController();
-    let retryDelay = 1000;
-    const connect = async () => {
-      if (controller.signal.aborted) return;
-      try {
-        await readRosterEvents(user, controller.signal, (state) => {
-          const settings = state.settings || {};
-          setWeeklyCode(settings.code || "");
-          setMatchDate(settings.matchDate || "");
-          setPaymentLink(settings.paymentLink || "");
-          setAdminDateInput((previous) => previous || settings.matchDate || "");
-          setAdminLinkInput((previous) => previous || settings.paymentLink || "");
-          setPlayers(state.players || []);
-          setDepartures(state.departures || []);
-          setHistory(state.history || []);
-        });
-        retryDelay = 1000;
-      } catch {
-        if (controller.signal.aborted) return;
+    let disposed = false;
+    let timerId = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
       }
-      const delay = retryDelay;
-      retryDelay = Math.min(retryDelay * 2, 30000);
-      window.setTimeout(() => void connect(), delay);
     };
-    void connect();
-    return () => controller.abort();
-  }, [user]);
+
+    const scheduleNextPoll = () => {
+      clearTimer();
+      if (disposed) return;
+      const delay = getNextPollDelayMs({
+        isVisible: document.visibilityState === "visible",
+        idleMs: Date.now() - lastActivityAtRef.current,
+      });
+      if (delay === null) return;
+      timerId = window.setTimeout(async () => {
+        timerId = null;
+        await refreshState({ force: true });
+        scheduleNextPoll();
+      }, delay);
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        lastActivityAtRef.current = Date.now();
+        void refreshState();
+        scheduleNextPoll();
+      } else {
+        clearTimer();
+        pollAbortRef.current?.abort();
+      }
+    };
+
+    const handleInteraction = () => {
+      const wasPaused = timerId === null;
+      lastActivityAtRef.current = Date.now();
+      if (document.visibilityState === "visible" && wasPaused) {
+        void refreshState();
+        scheduleNextPoll();
+      }
+    };
+
+    lastActivityAtRef.current = Date.now();
+    void refreshState({ force: true });
+    scheduleNextPoll();
+
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    window.addEventListener("pointerdown", handleInteraction, { passive: true });
+    window.addEventListener("keydown", handleInteraction);
+
+    return () => {
+      disposed = true;
+      clearTimer();
+      pollAbortRef.current?.abort();
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      window.removeEventListener("pointerdown", handleInteraction);
+      window.removeEventListener("keydown", handleInteraction);
+    };
+  }, [refreshState, user]);
 
   useEffect(() => {
     if (!user || typeof Notification === "undefined" || Notification.permission !== "granted") {
@@ -140,6 +218,7 @@ export default function App() {
       const title = payload.notification?.title || payload.data?.title || "Cricket Roster";
       const body = payload.notification?.body || payload.data?.body || "Your roster has been updated.";
       setStatusMsg(`${title}: ${body}`);
+      void refreshState({ force: true });
       if (typeof Notification !== "undefined" && Notification.permission === "granted") {
         if ("serviceWorker" in navigator) {
           navigator.serviceWorker.ready.then((reg) => {
@@ -152,7 +231,7 @@ export default function App() {
         }
       }
     });
-  }, [pushMessaging]);
+  }, [pushMessaging, refreshState]);
 
   const enableNotifications = async () => {
     setIsTogglingPush(true);
@@ -190,6 +269,7 @@ export default function App() {
     if (user && players.some((player) => player.uid === user.uid)) {
       try {
         await api.saveName(user, trimmed);
+        await refreshState({ force: true });
       } catch (saveError) {
         console.error("Failed to update name on roster:", saveError);
       }
@@ -201,6 +281,7 @@ export default function App() {
     try {
       await api.joinRoster(user, inputCode.trim().toUpperCase(), name.trim());
       setInputCode("");
+      await refreshState({ force: true });
     } catch (joinError) {
       setError(joinError.message);
     }
@@ -213,6 +294,7 @@ export default function App() {
     if (!window.confirm(message)) return;
     try {
       await api.removePlayer(user, adminToken, player.id);
+      await refreshState({ force: true });
     } catch (removeError) {
       window.alert(removeError.message || "Error removing player.");
     }
@@ -222,6 +304,7 @@ export default function App() {
     if (!paymentLink && !adminToken) return;
     try {
       await api.setPaid(user, adminToken, player.id, !player.paid);
+      await refreshState({ force: true });
     } catch (paymentError) {
       console.error("Error updating payment status:", paymentError);
     }
@@ -246,6 +329,7 @@ export default function App() {
   const generateCode = async () => {
     try {
       const result = await api.generateCode(user, adminToken);
+      await refreshState({ force: true });
       showTemporaryStatus(`New code generated: ${result.code}`);
     } catch (codeError) {
       window.alert(codeError.message);
@@ -260,6 +344,7 @@ export default function App() {
     try {
       await api.addPlayerByAdmin(user, adminToken, trimmed);
       setAdminPlayerName("");
+      await refreshState({ force: true });
       showTemporaryStatus(`Added "${trimmed}" to the roster!`);
     } catch (addError) {
       if (addError.message === "Admin access required.") {
@@ -278,6 +363,7 @@ export default function App() {
         paymentLink: adminLinkInput.trim(),
       });
       setAdminLinkInput(result.paymentLink);
+      await refreshState({ force: true });
       showTemporaryStatus("Session details updated!");
     } catch (saveError) {
       window.alert(saveError.message);
@@ -289,6 +375,7 @@ export default function App() {
     try {
       await api.archiveSession(user, adminToken, new Date().toLocaleDateString());
       setAdminLinkInput("");
+      await refreshState({ force: true });
       showTemporaryStatus("Session archived and roster cleared!");
     } catch (archiveError) {
       window.alert(archiveError.message || "Error archiving session.");
@@ -299,6 +386,7 @@ export default function App() {
     if (!window.confirm("Delete this history record?")) return;
     try {
       await api.deleteHistory(user, adminToken, id);
+      await refreshState({ force: true });
     } catch (deleteError) {
       window.alert(deleteError.message);
     }

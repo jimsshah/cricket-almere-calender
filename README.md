@@ -1,6 +1,6 @@
 # Cricket Roster
 
-Cricket Roster is a React/Vite client served as static assets by Vercel, with an Express API running as a Vercel Function. Firestore access stays on the server; the browser signs users in anonymously and receives roster changes over an authenticated server-sent event stream.
+Cricket Roster is a React/Vite client served as static assets by Vercel, with an Express API running as a Vercel Function. Firestore access stays on the server; the browser signs users in anonymously and refreshes roster state via short-lived authenticated requests while the tab is active.
 
 ## Requirements
 
@@ -57,7 +57,7 @@ npm run check
 npm start
 ```
 
-`npm run check` runs the automated tests and creates the production frontend in `public/`. `npm start` serves that build and the API from the same origin for local self-hosting. The Vercel function streams roster updates while connected; the client reconnects if a function connection ends. Configure a Vercel deployment check to use `GET /api/health/ready`; `GET /api/health` is a liveness check only. The readiness check confirms Firestore is reachable.
+`npm run check` runs the automated tests and creates the production frontend in `public/`. `npm start` serves that build and the API from the same origin for local self-hosting. The client polls `GET /api/state` only while the tab is visible and active (and refreshes immediately after actions, focus, or push notifications) so Vercel Fluid Compute functions do not stay open when idle. Configure a Vercel deployment check to use `GET /api/health/ready`; `GET /api/health` is a liveness check only. The readiness check confirms Firestore is reachable.
 
 Hashed frontend assets receive immutable caching, while the HTML and service worker are not cached so deployments can update clients. The production server sends browser security headers and a content security policy; if you add external browser integrations, update that policy deliberately.
 

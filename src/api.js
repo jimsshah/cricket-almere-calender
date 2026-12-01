@@ -1,4 +1,4 @@
-async function request(path, { user, adminToken, method = "GET", body } = {}) {
+async function request(path, { user, adminToken, method = "GET", body, signal } = {}) {
   const headers = { "Content-Type": "application/json" };
   if (user) headers.Authorization = `Bearer ${await user.getIdToken()}`;
   if (adminToken) headers["X-Admin-Token"] = adminToken;
@@ -6,6 +6,7 @@ async function request(path, { user, adminToken, method = "GET", body } = {}) {
   const response = await fetch(path, {
     method,
     headers,
+    signal,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const result = response.status === 204 ? null : await response.json();
@@ -65,35 +66,6 @@ export const api = {
     request("/api/push-token", { user, method: "DELETE", body: { token } }),
 };
 
-export async function readRosterEvents(user, signal, onState) {
-  const response = await fetch("/api/events", {
-    headers: { Authorization: `Bearer ${await user.getIdToken()}` },
-    signal,
-  });
-  if (!response.ok || !response.body) {
-    const result = await response.json().catch(() => null);
-    throw new Error(result?.error || "Live roster connection failed.");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) return;
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary !== -1) {
-      const event = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      const data = event
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
-        .join("\n");
-      if (data) onState(JSON.parse(data));
-      boundary = buffer.indexOf("\n\n");
-    }
-  }
+export function getRosterState(user, signal) {
+  return request("/api/state", { user, signal });
 }

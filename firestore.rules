@@ -1,0 +1,13 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // All Firestore reads and writes are performed server-side by index.js
+    // via firebase-admin (which bypasses Firestore Security Rules).
+    // Deny all direct client SDK access to protect roster data, weekly codes,
+    // departure history, and push notification tokens.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

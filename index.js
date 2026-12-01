@@ -258,60 +258,33 @@ app.post("/api/admin/session", adminLoginLimiter, requireUser, (req, res) => {
   });
 });
 
-app.get("/api/events", requireUser, (req, res) => {
-  res.set({
-    "Cache-Control": "no-cache, no-transform",
-    Connection: "keep-alive",
-    "Content-Type": "text/event-stream",
-    "X-Accel-Buffering": "no",
-  });
-  res.flushHeaders();
+async function loadRosterState() {
+  const [sessionSnapshot, playersSnapshot, departuresSnapshot, historySnapshot] = await Promise.all([
+    sessionRef.get(),
+    db.collection("players").orderBy("timestamp", "asc").get(),
+    departuresRef.orderBy("departedAt", "desc").get(),
+    db.collection("history").orderBy("archivedAt", "desc").limit(5).get(),
+  ]);
 
-  const state = { settings: null, players: [], departures: [], history: [] };
-  let closed = false;
-  const sendState = () => {
-    if (!closed) res.write(`data: ${JSON.stringify(state)}\n\n`);
+  return {
+    settings: sessionSnapshot.exists ? sessionSnapshot.data() : {},
+    players: playersSnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
+    departures: departuresSnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
+    history: historySnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
   };
-  const stopSettings = sessionRef.onSnapshot(
-    (snapshot) => {
-      state.settings = snapshot.exists ? snapshot.data() : {};
-      sendState();
-    },
-    () => res.end(),
-  );
-  const stopPlayers = db.collection("players").orderBy("timestamp", "asc").onSnapshot(
-    (snapshot) => {
-      state.players = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-      sendState();
-    },
-    () => res.end(),
-  );
-  const stopDepartures = departuresRef.orderBy("departedAt", "desc").onSnapshot(
-    (snapshot) => {
-      state.departures = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-      sendState();
-    },
-    () => res.end(),
-  );
-  const stopHistory = db.collection("history").orderBy("archivedAt", "desc").limit(5).onSnapshot(
-    (snapshot) => {
-      state.history = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-      sendState();
-    },
-    () => res.end(),
-  );
-  const heartbeat = setInterval(() => {
-    if (!closed) res.write(": keep-alive\n\n");
-  }, 25000);
+}
 
-  res.on("close", () => {
-    closed = true;
-    clearInterval(heartbeat);
-    stopSettings();
-    stopPlayers();
-    stopDepartures();
-    stopHistory();
-  });
+app.get("/api/state", requireUser, asyncRoute(async (_req, res) => {
+  const state = await loadRosterState();
+  res.set("Cache-Control", "no-store");
+  res.json(state);
+}));
+
+// Replaced the long-lived SSE stream with short-lived /api/state polling so
+// Vercel Fluid Compute instances do not stay provisioned while tabs sit open.
+app.get("/api/events", requireUser, (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.status(410).json({ error: "Live stream replaced by /api/state. Please refresh the page." });
 });
 
 app.post("/api/admin/code", requireUser, requireAdmin, asyncRoute(async (_req, res) => {
